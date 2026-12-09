@@ -8,6 +8,7 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.view.View;
 import android.webkit.WebSettings;
+import android.webkit.WebResourceRequest;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
@@ -73,6 +74,14 @@ public class LoginActivity extends Activity {
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
                 checkWebViewRedirectToken(url);
+            }
+
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                if (request != null && request.getUrl() != null) {
+                    if (checkWebViewRedirectToken(request.getUrl().toString())) return true;
+                }
+                return false;
             }
 
             @Override
@@ -151,7 +160,7 @@ public class LoginActivity extends Activity {
         try {
             String authUrl = "https://login.live.com/oauth20_authorize.srf"
                     + "?client_id=" + BEDROCK_CLIENT_ID
-                    + "&response_type=token"
+                    + "&response_type=code"
                     + "&redirect_uri=" + URLEncoder.encode(DESKTOP_REDIRECT, "UTF-8")
                     + "&scope=" + URLEncoder.encode(XBL_SCOPE, "UTF-8")
                     + "&prompt=select_account";
@@ -164,12 +173,14 @@ public class LoginActivity extends Activity {
 
     private boolean checkWebViewRedirectToken(String url) {
         if (url == null || tokenHandled) return false;
-        if (url.startsWith(DESKTOP_REDIRECT) && url.contains("access_token=")) {
-            tokenHandled = true;
+        if (url.startsWith(DESKTOP_REDIRECT)) {
             try {
-                Uri uri = Uri.parse(url.replace('#', '?'));
+                Uri uri = Uri.parse(url.contains("?") ? url.replace('#', '&') : url.replace('#', '?'));
                 final String accessToken = uri.getQueryParameter("access_token");
+                final String authCode = uri.getQueryParameter("code");
+                final String err = uri.getQueryParameter("error_description");
                 if (accessToken != null && !accessToken.isEmpty()) {
+                    tokenHandled = true;
                     txtLoginStatus.setText("Đã xác thực Microsoft! Đang lấy Gamertag...");
                     webView.setVisibility(View.GONE);
                     new Thread(new Runnable() {
@@ -179,6 +190,32 @@ public class LoginActivity extends Activity {
                         }
                     }).start();
                     return true;
+                } else if (authCode != null && !authCode.isEmpty()) {
+                    tokenHandled = true;
+                    txtLoginStatus.setText("Đang đổi mã xác thực Microsoft...");
+                    webView.setVisibility(View.GONE);
+                    new Thread(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                String form = "grant_type=authorization_code"
+                                        + "&client_id=" + BEDROCK_CLIENT_ID
+                                        + "&code=" + URLEncoder.encode(authCode, "UTF-8")
+                                        + "&redirect_uri=" + URLEncoder.encode(DESKTOP_REDIRECT, "UTF-8");
+                                JSONObject resp = postForm("https://login.live.com/oauth20_token.srf", form);
+                                if (resp.has("access_token")) {
+                                    exchangeXboxLiveToken(resp.getString("access_token"));
+                                } else {
+                                    runOnUiThread(() -> txtLoginStatus.setText("Không lấy được access_token"));
+                                }
+                            } catch (final Exception ex) {
+                                runOnUiThread(() -> txtLoginStatus.setText("Lỗi đổi code: " + ex.getMessage()));
+                            }
+                        }
+                    }).start();
+                    return true;
+                } else if (err != null && !err.isEmpty()) {
+                    txtLoginStatus.setText("Microsoft báo: " + err);
                 }
             } catch (Exception e) {
                 tokenHandled = false;
