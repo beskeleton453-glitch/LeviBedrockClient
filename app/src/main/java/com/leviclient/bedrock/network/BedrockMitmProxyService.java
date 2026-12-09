@@ -52,17 +52,21 @@ import org.cloudburstmc.protocol.bedrock.packet.PlayerActionPacket;
 import org.cloudburstmc.protocol.bedrock.packet.PlayerAuthInputPacket;
 import org.cloudburstmc.protocol.bedrock.packet.RemoveEntityPacket;
 import org.cloudburstmc.protocol.bedrock.packet.RequestNetworkSettingsPacket;
+import org.cloudburstmc.protocol.bedrock.packet.ServerToClientHandshakePacket;
 import org.cloudburstmc.protocol.bedrock.packet.SetEntityMotionPacket;
 import org.cloudburstmc.protocol.bedrock.packet.SetPlayerGameTypePacket;
 import org.cloudburstmc.protocol.bedrock.packet.StartGamePacket;
 import org.cloudburstmc.protocol.bedrock.packet.UpdateAbilitiesPacket;
 import org.cloudburstmc.protocol.common.PacketSignal;
 import java.lang.reflect.Field;
+import java.net.Inet4Address;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ThreadLocalRandom;
 
 public class BedrockMitmProxyService extends Service {
     public static final String ACTION_START = "com.leviclient.bedrock.MITM_START";
@@ -168,38 +172,57 @@ public class BedrockMitmProxyService extends Service {
                 String ver = GameAppManager.getAppVersion(this, prefs.getTargetPackage());
                 BedrockCodec defaultCodec = resolveCodec(944);
 
-                BedrockPong pong = new BedrockPong()
-                        .edition("MCPE")
-                        .motd("LeviClient -> " + target.getName())
-                        .subMotd("Modules + ESP + JS")
-                        .playerCount(1)
-                        .maximumPlayerCount(20)
-                        .gameType("Survival")
-                        .version(ver)
-                        .protocolVersion(defaultCodec.getProtocolVersion())
-                        .ipv4Port(boundPort)
-                        .ipv6Port(boundPort);
+                int[] candidatePorts = {19132, 19133, 19134, 19135};
+                Throwable bindErr = null;
+                Channel boundChannel = null;
 
-                ServerBootstrap bootstrap = new ServerBootstrap()
-                        .group(bossGroup)
-                        .channelFactory(RakChannelFactory.server(NioDatagramChannel.class))
-                        .option(RakChannelOption.RAK_ADVERTISEMENT, pong.toByteBuf())
-                        .childHandler(new BedrockServerInitializer() {
-                            @Override
-                            protected void initSession(BedrockServerSession clientToProxy) {
-                                clientToProxy.setCodec(BedrockCompat.CODEC);
-                                new MitmRelayBridge(clientToProxy, target, moduleManager).attach();
-                            }
-                        });
+                for (int port : candidatePorts) {
+                    try {
+                        BedrockPong pong = new BedrockPong()
+                                .edition("MCPE")
+                                .motd("LeviClient -> " + target.getName())
+                                .subMotd("Modules + ESP + JS")
+                                .playerCount(1)
+                                .maximumPlayerCount(20)
+                                .gameType("Survival")
+                                .version(ver)
+                                .protocolVersion(defaultCodec.getProtocolVersion())
+                                .ipv4Port(port)
+                                .ipv6Port(port);
 
-                serverChannel = bootstrap.bind(new InetSocketAddress("0.0.0.0", boundPort))
-                        .syncUninterruptibly()
-                        .channel();
+                        ServerBootstrap bootstrap = new ServerBootstrap()
+                                .group(bossGroup)
+                                .channelFactory(RakChannelFactory.server(NioDatagramChannel.class))
+                                .option(RakChannelOption.RAK_ADVERTISEMENT, pong.toByteBuf())
+                                .childHandler(new BedrockServerInitializer() {
+                                    @Override
+                                    protected void initSession(BedrockServerSession clientToProxy) {
+                                        clientToProxy.setCodec(BedrockCompat.CODEC);
+                                        new MitmRelayBridge(clientToProxy, target, moduleManager).attach();
+                                    }
+                                });
+
+                        boundChannel = bootstrap.bind(new InetSocketAddress("0.0.0.0", port))
+                                .syncUninterruptibly()
+                                .channel();
+                        boundPort = port;
+                        break;
+                    } catch (Throwable t) {
+                        bindErr = t;
+                    }
+                }
+
+                if (boundChannel == null) {
+                    throw (bindErr != null ? bindErr : new IllegalStateException("Không thể bind cổng 19132-19135"));
+                }
+
+                serverChannel = boundChannel;
                 isRunning = true;
                 scriptEngine.startWithScripts(scriptManager.getScripts());
             } catch (Throwable t) {
-                lastError = t.getMessage();
+                lastError = t.getClass().getSimpleName() + (t.getMessage() != null ? ": " + t.getMessage() : "");
                 isRunning = false;
+                cleanupMitm();
             }
         }, "LeviMitmThread").start();
     }
@@ -208,14 +231,16 @@ public class BedrockMitmProxyService extends Service {
         private final BedrockServerSession clientSession;
         private final ServerEntry target;
         private final ModuleManager moduleManager;
+        private final Object sessionLock = new Object();
 
         private volatile BedrockClientSession upstreamSession;
         private volatile boolean upstreamConnecting = false;
-        private final List<BedrockPacket> pendingToUpstream = new CopyOnWriteArrayList<BedrockPacket>();
+        private final List<BedrockPacket> pendingToUpstream = new ArrayList<BedrockPacket>();
 
         private volatile long localRuntimeId = -1;
         private volatile Vector3f localPos = Vector3f.ZERO;
         private final Map<Long, Vector3f> nearbyPlayers = new ConcurrentHashMap<Long, Vector3f>();
+        private final Map<Long, Long> uniqueToRuntimeId = new ConcurrentHashMap<Long, Long>();
         private volatile long lastAttackMs = 0;
         private volatile long lastModuleRefreshMs = 0;
 
@@ -346,7 +371,6 @@ public class BedrockMitmProxyService extends Service {
                             tryAttackNearest();
                         }
                         if (modFreeCam) {
-                            // Không gửi vị trí di chuyển FreeCam lên server
                             return PacketSignal.HANDLED;
                         }
                     } else if (packet instanceof MovePlayerPacket) {
@@ -372,163 +396,217 @@ public class BedrockMitmProxyService extends Service {
                 @Override
                 public void onDisconnect(CharSequence reason) {
                     EspState.clear();
-                    if (upstreamSession != null && upstreamSession.isConnected()) {
-                        upstreamSession.disconnect();
+                    synchronized (sessionLock) {
+                        pendingToUpstream.clear();
+                        if (upstreamSession != null && upstreamSession.isConnected()) {
+                            upstreamSession.disconnect();
+                        }
                     }
                 }
             });
         }
 
-        private void connectUpstream(final BedrockCodec codec, final BedrockPacket firstPacket) {
-            if (upstreamConnecting || upstreamSession != null) {
-                forwardToUpstream(firstPacket);
-                return;
+        private InetAddress resolveIpv4(String host) throws Exception {
+            InetAddress[] all = InetAddress.getAllByName(host);
+            for (InetAddress a : all) {
+                if (a instanceof Inet4Address) return a;
             }
-            upstreamConnecting = true;
-            pendingToUpstream.add(firstPacket);
+            return all[0];
+        }
 
-            new Bootstrap()
-                    .group(clientGroup)
-                    .channelFactory(RakChannelFactory.client(NioDatagramChannel.class))
-                    .handler(new BedrockClientInitializer() {
-                        @Override
-                        protected void initSession(BedrockClientSession session) {
-                            session.setCodec(codec);
-                            upstreamSession = session;
-                            upstreamConnecting = false;
+        private void connectUpstream(final BedrockCodec codec, final BedrockPacket firstPacket) {
+            synchronized (sessionLock) {
+                if (upstreamConnecting || upstreamSession != null) {
+                    forwardToUpstream(firstPacket);
+                    return;
+                }
+                upstreamConnecting = true;
+                pendingToUpstream.add(firstPacket);
+            }
 
-                            session.setPacketHandler(new BedrockPacketHandler() {
+            new Thread(() -> {
+                try {
+                    InetAddress addr = resolveIpv4(target.getHost());
+                    new Bootstrap()
+                            .group(clientGroup)
+                            .channelFactory(RakChannelFactory.client(NioDatagramChannel.class))
+                            .option(RakChannelOption.RAK_PROTOCOL_VERSION, 11)
+                            .option(RakChannelOption.RAK_CONNECT_TIMEOUT, 10000L)
+                            .option(RakChannelOption.RAK_GUID, ThreadLocalRandom.current().nextLong())
+                            .handler(new BedrockClientInitializer() {
                                 @Override
-                                public PacketSignal handlePacket(BedrockPacket serverPkt) {
-                                    packetsRelayed++;
-                                    refreshModuleFlags();
+                                protected void initSession(BedrockClientSession session) {
+                                    session.setCodec(codec);
+                                    session.setPacketHandler(new BedrockPacketHandler() {
+                                        @Override
+                                        public PacketSignal handlePacket(BedrockPacket serverPkt) {
+                                            packetsRelayed++;
+                                            refreshModuleFlags();
 
-                                    if (serverPkt instanceof NetworkSettingsPacket) {
-                                        NetworkSettingsPacket nsp = (NetworkSettingsPacket) serverPkt;
-                                        clientSession.sendPacketImmediately(nsp);
-                                        PacketCompressionAlgorithm alg = nsp.getCompressionAlgorithm();
-                                        if (alg != null) {
-                                            session.setCompression(alg);
-                                            clientSession.setCompression(alg);
-                                        }
-                                        return PacketSignal.HANDLED;
-                                    }
+                                            if (serverPkt instanceof NetworkSettingsPacket) {
+                                                NetworkSettingsPacket nsp = (NetworkSettingsPacket) serverPkt;
+                                                clientSession.sendPacketImmediately(nsp);
+                                                PacketCompressionAlgorithm alg = nsp.getCompressionAlgorithm();
+                                                if (alg != null) {
+                                                    session.setCompression(alg);
+                                                    clientSession.setCompression(alg);
+                                                }
+                                                return PacketSignal.HANDLED;
+                                            }
 
-                                    if (serverPkt instanceof StartGamePacket) {
-                                        StartGamePacket sg = (StartGamePacket) serverPkt;
-                                        localRuntimeId = sg.getRuntimeEntityId();
-                                        if (sg.getPlayerPosition() != null) {
-                                            localPos = sg.getPlayerPosition();
-                                            EspState.localX = localPos.getX();
-                                            EspState.localY = localPos.getY();
-                                            EspState.localZ = localPos.getZ();
-                                            ScriptRuntimeEngine.playerX = localPos.getX();
-                                            ScriptRuntimeEngine.playerY = localPos.getY();
-                                            ScriptRuntimeEngine.playerZ = localPos.getZ();
-                                        }
-                                    } else if (serverPkt instanceof UpdateAbilitiesPacket) {
-                                        if (modFly) {
-                                            UpdateAbilitiesPacket uap = (UpdateAbilitiesPacket) serverPkt;
-                                            for (AbilityLayer layer : uap.getAbilityLayers()) {
-                                                layer.getAbilitiesSet().add(Ability.MAY_FLY);
-                                                layer.getAbilitiesSet().add(Ability.FLYING);
-                                                layer.getAbilityValues().add(Ability.MAY_FLY);
+                                            if (serverPkt instanceof ServerToClientHandshakePacket) {
+                                                String encMsg = "Server bật mã hóa Xbox (Online Mode). Hãy chuyển sang Direct Relay để vào server này!";
+                                                lastError = encMsg;
+                                                if (session.isConnected()) session.disconnect();
+                                                if (clientSession.isConnected()) clientSession.disconnect(encMsg);
+                                                return PacketSignal.HANDLED;
                                             }
-                                        }
-                                    } else if (serverPkt instanceof PlayStatusPacket) {
-                                        PlayStatusPacket ps = (PlayStatusPacket) serverPkt;
-                                        if (ps.getStatus() == PlayStatusPacket.Status.PLAYER_SPAWN) {
-                                            if (modFullBright) {
-                                                fullBrightApplied = true;
-                                                sendEffectToClient(16, 1, 999999);
+
+                                            if (serverPkt instanceof StartGamePacket) {
+                                                StartGamePacket sg = (StartGamePacket) serverPkt;
+                                                localRuntimeId = sg.getRuntimeEntityId();
+                                                if (sg.getPlayerPosition() != null) {
+                                                    localPos = sg.getPlayerPosition();
+                                                    EspState.localX = localPos.getX();
+                                                    EspState.localY = localPos.getY();
+                                                    EspState.localZ = localPos.getZ();
+                                                    ScriptRuntimeEngine.playerX = localPos.getX();
+                                                    ScriptRuntimeEngine.playerY = localPos.getY();
+                                                    ScriptRuntimeEngine.playerZ = localPos.getZ();
+                                                }
+                                            } else if (serverPkt instanceof UpdateAbilitiesPacket) {
+                                                if (modFly) {
+                                                    UpdateAbilitiesPacket uap = (UpdateAbilitiesPacket) serverPkt;
+                                                    for (AbilityLayer layer : uap.getAbilityLayers()) {
+                                                        layer.getAbilitiesSet().add(Ability.MAY_FLY);
+                                                        layer.getAbilitiesSet().add(Ability.FLYING);
+                                                        layer.getAbilityValues().add(Ability.MAY_FLY);
+                                                    }
+                                                }
+                                            } else if (serverPkt instanceof PlayStatusPacket) {
+                                                PlayStatusPacket ps = (PlayStatusPacket) serverPkt;
+                                                if (ps.getStatus() == PlayStatusPacket.Status.PLAYER_SPAWN) {
+                                                    if (modFullBright) {
+                                                        fullBrightApplied = true;
+                                                        sendEffectToClient(16, 1, 999999);
+                                                    }
+                                                    if (modSpeed) {
+                                                        speedApplied = true;
+                                                        sendEffectToClient(1, 1, 999999);
+                                                    }
+                                                    if (modFastBreak) {
+                                                        hasteApplied = true;
+                                                        sendEffectToClient(3, 1, 999999);
+                                                    }
+                                                }
+                                            } else if (serverPkt instanceof AddPlayerPacket) {
+                                                AddPlayerPacket ap = (AddPlayerPacket) serverPkt;
+                                                uniqueToRuntimeId.put(ap.getUniqueEntityId(), ap.getRuntimeEntityId());
+                                                if (ap.getPosition() != null) {
+                                                    nearbyPlayers.put(ap.getRuntimeEntityId(), ap.getPosition());
+                                                    EspState.players.put(ap.getRuntimeEntityId(), new EspState.TrackedPlayer(
+                                                            ap.getRuntimeEntityId(),
+                                                            ap.getUsername(),
+                                                            ap.getPosition().getX(),
+                                                            ap.getPosition().getY(),
+                                                            ap.getPosition().getZ()
+                                                    ));
+                                                }
+                                            } else if (serverPkt instanceof MovePlayerPacket) {
+                                                MovePlayerPacket mp = (MovePlayerPacket) serverPkt;
+                                                if (mp.getRuntimeEntityId() != localRuntimeId && mp.getPosition() != null) {
+                                                    nearbyPlayers.put(mp.getRuntimeEntityId(), mp.getPosition());
+                                                    EspState.TrackedPlayer tp = EspState.players.get(mp.getRuntimeEntityId());
+                                                    if (tp != null) {
+                                                        tp.x = mp.getPosition().getX();
+                                                        tp.y = mp.getPosition().getY();
+                                                        tp.z = mp.getPosition().getZ();
+                                                    }
+                                                }
+                                            } else if (serverPkt instanceof RemoveEntityPacket) {
+                                                long uid = ((RemoveEntityPacket) serverPkt).getUniqueEntityId();
+                                                Long rid = uniqueToRuntimeId.remove(uid);
+                                                nearbyPlayers.remove(uid);
+                                                EspState.players.remove(uid);
+                                                if (rid != null) {
+                                                    nearbyPlayers.remove(rid);
+                                                    EspState.players.remove(rid);
+                                                }
+                                            } else if (serverPkt instanceof EntityEventPacket) {
+                                                EntityEventPacket ee = (EntityEventPacket) serverPkt;
+                                                if (modNoHurtCam && ee.getRuntimeEntityId() == localRuntimeId && ee.getType() == EntityEventType.HURT) {
+                                                    return PacketSignal.HANDLED;
+                                                }
+                                            } else if (serverPkt instanceof SetEntityMotionPacket) {
+                                                SetEntityMotionPacket sem = (SetEntityMotionPacket) serverPkt;
+                                                if (modVelocity && sem.getRuntimeEntityId() == localRuntimeId) {
+                                                    return PacketSignal.HANDLED;
+                                                }
                                             }
-                                            if (modSpeed) {
-                                                speedApplied = true;
-                                                sendEffectToClient(1, 1, 999999);
+
+                                            if (clientSession.isConnected()) {
+                                                clientSession.sendPacket(serverPkt);
                                             }
-                                            if (modFastBreak) {
-                                                hasteApplied = true;
-                                                sendEffectToClient(3, 1, 999999);
-                                            }
-                                        }
-                                    } else if (serverPkt instanceof AddPlayerPacket) {
-                                        AddPlayerPacket ap = (AddPlayerPacket) serverPkt;
-                                        if (ap.getPosition() != null) {
-                                            nearbyPlayers.put(ap.getRuntimeEntityId(), ap.getPosition());
-                                            EspState.players.put(ap.getRuntimeEntityId(), new EspState.TrackedPlayer(
-                                                    ap.getRuntimeEntityId(),
-                                                    ap.getUsername(),
-                                                    ap.getPosition().getX(),
-                                                    ap.getPosition().getY(),
-                                                    ap.getPosition().getZ()
-                                            ));
-                                        }
-                                    } else if (serverPkt instanceof MovePlayerPacket) {
-                                        MovePlayerPacket mp = (MovePlayerPacket) serverPkt;
-                                        if (mp.getRuntimeEntityId() != localRuntimeId && mp.getPosition() != null) {
-                                            nearbyPlayers.put(mp.getRuntimeEntityId(), mp.getPosition());
-                                            EspState.TrackedPlayer tp = EspState.players.get(mp.getRuntimeEntityId());
-                                            if (tp != null) {
-                                                tp.x = mp.getPosition().getX();
-                                                tp.y = mp.getPosition().getY();
-                                                tp.z = mp.getPosition().getZ();
-                                            }
-                                        }
-                                    } else if (serverPkt instanceof RemoveEntityPacket) {
-                                        long uid = ((RemoveEntityPacket) serverPkt).getUniqueEntityId();
-                                        nearbyPlayers.remove(uid);
-                                        EspState.players.remove(uid);
-                                    } else if (serverPkt instanceof EntityEventPacket) {
-                                        EntityEventPacket ee = (EntityEventPacket) serverPkt;
-                                        if (modNoHurtCam && ee.getRuntimeEntityId() == localRuntimeId && ee.getType() == EntityEventType.HURT) {
                                             return PacketSignal.HANDLED;
                                         }
-                                    } else if (serverPkt instanceof SetEntityMotionPacket) {
-                                        SetEntityMotionPacket sem = (SetEntityMotionPacket) serverPkt;
-                                        if (modVelocity && sem.getRuntimeEntityId() == localRuntimeId) {
-                                            return PacketSignal.HANDLED;
-                                        }
-                                    }
 
-                                    if (clientSession.isConnected()) {
-                                        clientSession.sendPacket(serverPkt);
+                                        @Override
+                                        public void onDisconnect(CharSequence reason) {
+                                            EspState.clear();
+                                            if (clientSession.isConnected()) {
+                                                clientSession.disconnect(reason);
+                                            }
+                                        }
+                                    });
+
+                                    synchronized (sessionLock) {
+                                        upstreamSession = session;
+                                        upstreamConnecting = false;
+                                        for (BedrockPacket p : pendingToUpstream) {
+                                            session.sendPacket(p);
+                                        }
+                                        pendingToUpstream.clear();
                                     }
-                                    return PacketSignal.HANDLED;
                                 }
-
-                                @Override
-                                public void onDisconnect(CharSequence reason) {
-                                    EspState.clear();
+                            })
+                            .connect(new InetSocketAddress(addr, target.getPort()))
+                            .addListener(future -> {
+                                if (!future.isSuccess()) {
+                                    synchronized (sessionLock) {
+                                        upstreamConnecting = false;
+                                        pendingToUpstream.clear();
+                                    }
+                                    Throwable cause = future.cause();
+                                    String msg = (cause != null)
+                                            ? (cause.getClass().getSimpleName() + (cause.getMessage() != null ? ": " + cause.getMessage() : ""))
+                                            : "Không kết nối được server";
+                                    lastError = msg;
                                     if (clientSession.isConnected()) {
-                                        clientSession.disconnect(reason);
+                                        clientSession.disconnect("Lỗi kết nối server đích: " + msg);
                                     }
                                 }
                             });
-
-                            for (BedrockPacket p : pendingToUpstream) {
-                                session.sendPacket(p);
-                            }
-                            pendingToUpstream.clear();
-                        }
-                    })
-                    .connect(new InetSocketAddress(target.getHost(), target.getPort()))
-                    .addListener(future -> {
-                        if (!future.isSuccess()) {
-                            upstreamConnecting = false;
-                            lastError = future.cause() != null ? future.cause().getMessage() : "Không kết nối được server";
-                            if (clientSession.isConnected()) {
-                                clientSession.disconnect("Lỗi kết nối server đích: " + lastError);
-                            }
-                        }
-                    });
+                } catch (Throwable t) {
+                    synchronized (sessionLock) {
+                        upstreamConnecting = false;
+                        pendingToUpstream.clear();
+                    }
+                    lastError = t.getClass().getSimpleName() + (t.getMessage() != null ? ": " + t.getMessage() : "");
+                    if (clientSession.isConnected()) {
+                        clientSession.disconnect("Lỗi kết nối server đích: " + lastError);
+                    }
+                }
+            }, "LeviMitmConnectThread").start();
         }
 
         private void forwardToUpstream(BedrockPacket packet) {
-            BedrockClientSession up = upstreamSession;
-            if (up != null && up.isConnected()) {
-                up.sendPacket(packet);
-            } else {
-                pendingToUpstream.add(packet);
+            synchronized (sessionLock) {
+                BedrockClientSession up = upstreamSession;
+                if (up != null && up.isConnected()) {
+                    up.sendPacket(packet);
+                } else {
+                    pendingToUpstream.add(packet);
+                }
             }
         }
 
@@ -577,7 +655,7 @@ public class BedrockMitmProxyService extends Service {
         }
     }
 
-    private void stopMitm() {
+    private void cleanupMitm() {
         isRunning = false;
         EspState.clear();
         scriptEngine.stop();
@@ -593,13 +671,17 @@ public class BedrockMitmProxyService extends Service {
             clientGroup.shutdownGracefully();
             clientGroup = null;
         }
+    }
+
+    private void stopMitm() {
+        cleanupMitm();
         stopForeground(true);
         stopSelf();
     }
 
     @Override
     public void onDestroy() {
-        stopMitm();
+        cleanupMitm();
         super.onDestroy();
     }
 

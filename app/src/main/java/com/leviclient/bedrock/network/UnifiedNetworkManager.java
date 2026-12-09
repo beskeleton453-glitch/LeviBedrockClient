@@ -24,15 +24,15 @@ public class UnifiedNetworkManager {
 
     public static void startNetwork(Context context, NetworkMode mode) {
         if (mode == NetworkMode.MITM_CLOUDBURST) {
-            stopService(context, BedrockVpnService.class, BedrockVpnService.ACTION_STOP);
-            stopService(context, CaptureProxyService.class, CaptureProxyService.ACTION_STOP);
+            stopService(context, BedrockVpnService.class);
+            stopService(context, CaptureProxyService.class);
             startServiceCompat(context, BedrockMitmProxyService.class, BedrockMitmProxyService.ACTION_START);
         } else if (mode == NetworkMode.CAPTURE) {
-            stopService(context, BedrockVpnService.class, BedrockVpnService.ACTION_STOP);
-            stopService(context, BedrockMitmProxyService.class, BedrockMitmProxyService.ACTION_STOP);
+            stopService(context, BedrockVpnService.class);
+            stopService(context, BedrockMitmProxyService.class);
             startServiceCompat(context, CaptureProxyService.class, CaptureProxyService.ACTION_START);
         } else {
-            stopService(context, BedrockMitmProxyService.class, BedrockMitmProxyService.ACTION_STOP);
+            stopService(context, BedrockMitmProxyService.class);
             startServiceCompat(context, BedrockVpnService.class, BedrockVpnService.ACTION_START);
             startServiceCompat(context, CaptureProxyService.class, CaptureProxyService.ACTION_START);
         }
@@ -48,16 +48,17 @@ public class UnifiedNetworkManager {
         }
     }
 
-    private static void stopService(Context context, Class<?> cls, String action) {
-        Intent i = new Intent(context, cls);
-        i.setAction(action);
-        context.startService(i);
+    private static void stopService(Context context, Class<?> cls) {
+        try {
+            context.stopService(new Intent(context, cls));
+        } catch (Exception ignored) {
+        }
     }
 
     public static void stopAll(Context context) {
-        stopService(context, BedrockVpnService.class, BedrockVpnService.ACTION_STOP);
-        stopService(context, CaptureProxyService.class, CaptureProxyService.ACTION_STOP);
-        stopService(context, BedrockMitmProxyService.class, BedrockMitmProxyService.ACTION_STOP);
+        stopService(context, BedrockVpnService.class);
+        stopService(context, CaptureProxyService.class);
+        stopService(context, BedrockMitmProxyService.class);
     }
 
     public static boolean isAnyRunning() {
