@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LeviBedrock Client</string>
+    <string name="subtitle_versions">Bedrock 1.26.52 - 1.26.62 | ClickGUI &amp; Proxy</string>
+</resources>

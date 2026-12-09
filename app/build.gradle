@@ -1,0 +1,52 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.leviclient.bedrock'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "com.leviclient.bedrock"
+        minSdk 26
+        targetSdk 35
+        versionCode 11
+        versionName "11.0.0-clean-a15"
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    packaging {
+        resources {
+            excludes += [
+                'META-INF/INDEX.LIST',
+                'META-INF/io.netty.versions.properties',
+                'META-INF/DEPENDENCIES',
+                'META-INF/LICENSE*',
+                'META-INF/NOTICE*',
+                'META-INF/*.md',
+                'META-INF/MANIFEST.MF',
+                'META-INF/versions/**',
+                'META-INF/*.SF',
+                'META-INF/*.DSA',
+                'META-INF/*.RSA'
+            ]
+        }
+    }
+}
+
+dependencies {
+    implementation 'org.cloudburstmc.protocol:bedrock-connection:3.0.0.Beta14-SNAPSHOT'
+    implementation 'org.cloudburstmc.netty:netty-transport-nethernet:2.0.0.CR6-SNAPSHOT'
+    implementation 'org.mozilla:rhino:1.7.15.1'
+}
