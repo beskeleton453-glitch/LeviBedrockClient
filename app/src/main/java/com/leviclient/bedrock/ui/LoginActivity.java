@@ -32,6 +32,7 @@ import java.nio.charset.StandardCharsets;
 public class LoginActivity extends Activity {
 
     private static final String BEDROCK_CLIENT_ID = "00000000441cc96b";
+    private static final String WEBVIEW_CLIENT_ID = "00000000402b5328";
     private static final String XBL_SCOPE = "service::user.auth.xboxlive.com::MBI_SSL";
     private static final String DESKTOP_REDIRECT = "https://login.live.com/oauth20_desktop.srf";
 
@@ -159,8 +160,9 @@ public class LoginActivity extends Activity {
         txtLoginStatus.setText("Đăng nhập tài khoản Microsoft bên dưới...");
         try {
             String authUrl = "https://login.live.com/oauth20_authorize.srf"
-                    + "?client_id=" + BEDROCK_CLIENT_ID
+                    + "?client_id=" + WEBVIEW_CLIENT_ID
                     + "&response_type=code"
+                    + "&display=touch"
                     + "&redirect_uri=" + URLEncoder.encode(DESKTOP_REDIRECT, "UTF-8")
                     + "&scope=" + URLEncoder.encode(XBL_SCOPE, "UTF-8")
                     + "&prompt=select_account";
@@ -186,7 +188,7 @@ public class LoginActivity extends Activity {
                     new Thread(new Runnable() {
                         @Override
                         public void run() {
-                            exchangeXboxLiveToken(accessToken);
+                            exchangeXboxLiveToken(accessToken, "t=");
                         }
                     }).start();
                     return true;
@@ -199,12 +201,13 @@ public class LoginActivity extends Activity {
                         public void run() {
                             try {
                                 String form = "grant_type=authorization_code"
-                                        + "&client_id=" + BEDROCK_CLIENT_ID
+                                        + "&client_id=" + WEBVIEW_CLIENT_ID
                                         + "&code=" + URLEncoder.encode(authCode, "UTF-8")
-                                        + "&redirect_uri=" + URLEncoder.encode(DESKTOP_REDIRECT, "UTF-8");
+                                        + "&redirect_uri=" + URLEncoder.encode(DESKTOP_REDIRECT, "UTF-8")
+                                        + "&scope=" + URLEncoder.encode(XBL_SCOPE, "UTF-8");
                                 JSONObject resp = postForm("https://login.live.com/oauth20_token.srf", form);
                                 if (resp.has("access_token")) {
-                                    exchangeXboxLiveToken(resp.getString("access_token"));
+                                    exchangeXboxLiveToken(resp.getString("access_token"), "d=");
                                 } else {
                                     runOnUiThread(() -> txtLoginStatus.setText("Không lấy được access_token"));
                                 }
@@ -294,7 +297,7 @@ public class LoginActivity extends Activity {
                             txtLoginStatus.setText("Đã xác thực Microsoft! Đang lấy Gamertag & Minecraft Token...");
                         }
                     });
-                    exchangeXboxLiveToken(accessToken);
+                    exchangeXboxLiveToken(accessToken, "t=");
                     return;
                 }
             } catch (Exception ignored) {
@@ -302,12 +305,12 @@ public class LoginActivity extends Activity {
         }
     }
 
-    private void exchangeXboxLiveToken(String msAccessToken) {
+    private void exchangeXboxLiveToken(String msAccessToken, String rpsPrefix) {
         try {
             JSONObject xblProps = new JSONObject();
             xblProps.put("AuthMethod", "RPS");
             xblProps.put("SiteName", "user.auth.xboxlive.com");
-            xblProps.put("RpsTicket", "t=" + msAccessToken);
+            xblProps.put("RpsTicket", rpsPrefix + msAccessToken);
 
             JSONObject xblBody = new JSONObject();
             xblBody.put("Properties", xblProps);
